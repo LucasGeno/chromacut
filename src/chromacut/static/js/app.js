@@ -10,11 +10,11 @@ import { drawOverlay } from './overlay.js?v=9c';
 import { setupInteraction, refreshCellPreview, rebuildCellThumbnail } from './interaction.js';
 import { updatePreview, quickGreenRemove } from './preview.js';
 import { doExport } from './export.js';
-import { auth, isAuthed, requireAuth, ensureResolved, initThemeToggle } from './auth.js?v=11';
+import { auth, isAuthed, requireAuth, ensureResolved, initThemeToggle } from './auth.js?v=12';
 
 // ---- Umbrella chrome + gated-state bootstrap ----
 initThemeToggle();
-ensureResolved(); // resolve /auth/me → toggles body.is-anon; never throws.
+ensureResolved(); // resolve /auth/verify → toggles body.is-anon; never throws.
 
 // ---- DOM refs ----
 const $ = (sel) => document.querySelector(sel);

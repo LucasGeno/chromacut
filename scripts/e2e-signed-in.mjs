@@ -106,7 +106,11 @@ try {
 
   // Upload the fixture -> drives POST /api/analyze through the gate.
   console.log(`[e2e] uploading ${path.basename(FIXTURE)}`);
-  await page.setInputFiles('#file-input', FIXTURE);
+  const [fileChooser] = await Promise.all([
+    page.waitForEvent('filechooser', { timeout: 10000 }),
+    page.locator('#btn-choose').click(),
+  ]);
+  await fileChooser.setFiles(FIXTURE);
   await page.waitForSelector('#workspace:not(.hidden)', { timeout: 20000 });
   await page.waitForSelector('#loading-overlay', { state: 'hidden', timeout: 30000 });
   await page.waitForFunction(() => {
