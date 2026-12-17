@@ -1,9 +1,9 @@
 /* ============================================================
    auth.js — umbrella chrome + gated-state UX.
 
-   Behind the umbrella (admin present), GET /auth/me returns identity JSON;
-   the generate actions (analyze/extract/preview) work for signed-in users.
-   Standalone (`python -m chromacut`), /auth/me 404s. Loopback hosts use the
+   Behind the umbrella, GET /auth/verify checks the same session used to gate
+   analyze, extract, and preview requests. The identity chip uses /auth/me.
+   Standalone (`python -m chromacut`), /auth/verify 404s. Loopback hosts use the
    local backend directly; every non-loopback host remains anonymous.
 
    Also owns the theme toggle (mirrors the umbrella BaseLayout handler).
@@ -16,7 +16,7 @@ export const auth = {
   resolved: false,
 };
 
-/** True once we know the visitor is signed in. Until /auth/me resolves we
+/** True once we know the visitor is signed in. Until /auth/verify resolves we
  *  optimistically allow nothing destructive; analyze() awaits ensureResolved. */
 export function isAuthed() {
   return auth.authenticated === true;
@@ -32,7 +32,7 @@ export function ensureResolved() {
   if (_resolvePromise) return _resolvePromise;
   _resolvePromise = (async () => {
     try {
-      const r = await fetch("/auth/me", {
+      const r = await fetch("/auth/verify", {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
       });
