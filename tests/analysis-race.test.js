@@ -31,7 +31,7 @@ globalThis.Image = class { width = 2; height = 2; constructor() { images.push(th
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; });
     return { promise, resolve }; };
 globalThis.fetch = async (url, options) => {
-    if (url === '/auth/me') return { ok: true, json: async () => ({ authenticated: true }) };
+    if (url === '/auth/verify') return { ok: true, json: async () => ({ authenticated: true }) };
     const response = deferred(), body = deferred();
     requests.push({ response, body, options });
     await response.promise;
