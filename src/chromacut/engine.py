@@ -51,6 +51,11 @@ def pad_and_resize(
     resample: str = "lanczos",
 ) -> Image.Image:
     """Tight-crop to visible content, center on padded canvas, resize."""
+    if canvas_size < 1:
+        raise ValueError("canvas_size must be at least 1")
+    if not 0 <= padding_pct < 1:
+        raise ValueError("padding_pct must be at least 0 and less than 1")
+
     arr = np.array(img)
     alpha = arr[:, :, 3]
     mask = alpha >= 128

@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import math
 import re
 import warnings
 import zipfile
@@ -13,6 +14,7 @@ from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
+from starlette.exceptions import HTTPException
 
 from chromacut.engine import despill_crop, despill_extract, pad_and_resize
 from chromacut.grid import analyze_image
@@ -21,6 +23,13 @@ from chromacut.utils import sanitize_name
 STATIC_DIR = Path(__file__).parent / "static"
 GUIDES_DIR = Path(__file__).parent / "guides"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_FORM_OVERHEAD_BYTES = 1024 * 1024  # multipart framing plus the settings field
+
+# Export limits. The UI offers 256-1024 px and 0-30% padding.
+MIN_OUTPUT_SIZE = 16
+MAX_OUTPUT_SIZE = 2048
+MAX_PADDING = 0.5  # exclusive
+MAX_CELLS = 64
 
 # Decompression-bomb guard: cap the total pixel count Pillow will decode and
 # promote its soft warning to a hard error. A small file can still expand to a
@@ -30,7 +39,57 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 Image.MAX_IMAGE_PIXELS = 64_000_000
 warnings.simplefilter("error", Image.DecompressionBombWarning)
 
+TOO_LARGE = {"error": "File too large (max 50 MB)"}
+
+
+class _BodyTooLarge(HTTPException):
+    """An HTTPException so FastAPI's form parsing re-raises it unchanged."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413)
+
+
+class _BodyLimitMiddleware:
+    """Stop reading a request body once it exceeds the upload limit.
+
+    Starlette spools the whole multipart body to disk before an endpoint runs,
+    so the per-file check in `_read_image` alone cannot stop a long upload.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = MAX_UPLOAD_BYTES + MAX_FORM_OVERHEAD_BYTES
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > limit:
+            await JSONResponse(TOO_LARGE, status_code=413)(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise _BodyTooLarge
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
 app = FastAPI(title="chromacut")
+app.add_middleware(_BodyLimitMiddleware)
+
+
+@app.exception_handler(_BodyTooLarge)
+async def _body_too_large(request, exc):
+    return JSONResponse(TOO_LARGE, status_code=413)
 
 # Serve static files (CSS, JS)
 if STATIC_DIR.exists():
@@ -51,7 +110,7 @@ async def index():
 async def _read_image(file: UploadFile, mode: str | None = None) -> Image.Image | JSONResponse:
     contents = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(contents) > MAX_UPLOAD_BYTES:
-        return JSONResponse({"error": "File too large (max 50 MB)"}, status_code=413)
+        return JSONResponse(TOO_LARGE, status_code=413)
     try:
         img = Image.open(io.BytesIO(contents))
         if mode is not None:
@@ -83,12 +142,45 @@ async def analyze(file: UploadFile = File(...)):
     return JSONResponse(result)
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _export_settings_error(config) -> str | None:
+    """Describe the first invalid /api/extract setting, or return None."""
+    if not isinstance(config, dict):
+        return "Settings must be a JSON object"
+
+    size = config.get("output_size", 512)
+    if type(size) is not int or not MIN_OUTPUT_SIZE <= size <= MAX_OUTPUT_SIZE:
+        return f"output_size must be an integer from {MIN_OUTPUT_SIZE} to {MAX_OUTPUT_SIZE}"
+
+    padding = config.get("padding", 0.15)
+    if not _is_number(padding) or not 0 <= padding < MAX_PADDING:
+        return f"padding must be at least 0 and less than {MAX_PADDING}"
+
+    cells = config.get("cells", [{}])
+    if not isinstance(cells, list) or not 1 <= len(cells) <= MAX_CELLS:
+        return f"cells must be a list of 1 to {MAX_CELLS} items"
+    for cell in cells:
+        if not isinstance(cell, dict) or not isinstance(cell.get("name", ""), str):
+            return "Each cell must be an object with a text name"
+        if not all(_is_number(cell.get(key, 0)) for key in ("x", "y")):
+            return "cell x and y must be numbers"
+        if not all(_is_number(cell.get(key, 1)) and cell.get(key, 1) >= 1 for key in ("w", "h")):
+            return "cell w and h must be at least 1"
+    return None
+
+
 @app.post("/api/extract")
 async def extract(file: UploadFile = File(...), settings: str = Form(...)):
     try:
         config = json.loads(settings)
     except (json.JSONDecodeError, TypeError):
         return JSONResponse({"error": "Invalid settings JSON"}, status_code=400)
+
+    if error := _export_settings_error(config):
+        return JSONResponse({"error": error}, status_code=400)
 
     img = await _read_image(file, mode="RGBA")
     if isinstance(img, JSONResponse):
@@ -155,7 +247,7 @@ async def preview(file: UploadFile = File(...), settings: str = Form(...)):
         cy = int(config["y"])
         cw = int(config["w"])
         ch = int(config["h"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return JSONResponse({"error": "Missing or non-numeric bounds (x, y, w, h required)"}, status_code=400)
 
     img = await _read_image(file, mode="RGBA")
