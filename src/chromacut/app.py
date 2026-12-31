@@ -29,7 +29,9 @@ MAX_FORM_OVERHEAD_BYTES = 1024 * 1024  # multipart framing plus the settings fie
 MIN_OUTPUT_SIZE = 16
 MAX_OUTPUT_SIZE = 2048
 MAX_PADDING = 0.5  # exclusive
-MAX_CELLS = 64
+MAX_CELLS = 200  # a cell is at least 5% x 10% of the sheet, so detection finds no more
+MAX_EXPORT_PIXELS = 64 * 1024 * 1024  # all output canvases together
+MAX_SOURCE_PIXELS = 256_000_000  # all cropped cells together
 
 # Decompression-bomb guard: cap the total pixel count Pillow will decode and
 # promote its soft warning to a hard error. A small file can still expand to a
@@ -143,7 +145,12 @@ async def analyze(file: UploadFile = File(...)):
 
 
 def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float
+        return False
 
 
 def _export_settings_error(config) -> str | None:
@@ -162,6 +169,8 @@ def _export_settings_error(config) -> str | None:
     cells = config.get("cells", [{}])
     if not isinstance(cells, list) or not 1 <= len(cells) <= MAX_CELLS:
         return f"cells must be a list of 1 to {MAX_CELLS} items"
+    if len(cells) * size * size > MAX_EXPORT_PIXELS:
+        return "Too many cells at this output_size. Export fewer cells or choose a smaller size"
     for cell in cells:
         if not isinstance(cell, dict) or not isinstance(cell.get("name", ""), str):
             return "Each cell must be an object with a text name"
@@ -192,42 +201,41 @@ async def extract(file: UploadFile = File(...), settings: str = Form(...)):
     resample = "nearest" if art_style == "pixel" else "lanczos"
     cells = config.get("cells", [{"index": 0, "name": "icon"}])
 
-    # Process each requested cell using client-provided bounds
-    processed_cells = []
+    # Clamp the client-provided bounds to the image
+    crops = []
     for cell_req in cells:
         name = sanitize_name(cell_req.get("name", f"icon-{cell_req.get('index', 0)}"))
 
-        cx = cell_req.get("x", 0)
-        cy = cell_req.get("y", 0)
-        cw = cell_req.get("w", img.width)
-        ch = cell_req.get("h", img.height)
+        cx = max(0, min(cell_req.get("x", 0), img.width - 1))
+        cy = max(0, min(cell_req.get("y", 0), img.height - 1))
+        cw = min(cell_req.get("w", img.width), img.width - cx)
+        ch = min(cell_req.get("h", img.height), img.height - cy)
+        crops.append((name, cx, cy, cw, ch))
 
-        cx = max(0, min(cx, img.width - 1))
-        cy = max(0, min(cy, img.height - 1))
-        cw = min(cw, img.width - cx)
-        ch = min(ch, img.height - cy)
+    if sum(cw * ch for _, _, _, cw, ch in crops) > MAX_SOURCE_PIXELS:
+        return JSONResponse(
+            {"error": "The cells cover too many pixels. Export fewer cells at a time"},
+            status_code=400,
+        )
 
-        cropped = img.crop((cx, cy, cx + cw, cy + ch))
-        processed = despill_extract(cropped)
-        final = pad_and_resize(processed, output_size, padding, resample)
-
+    def render(cx, cy, cw, ch) -> bytes:
+        processed = despill_extract(img.crop((cx, cy, cx + cw, cy + ch)))
         png_buf = io.BytesIO()
-        final.save(png_buf, "PNG")
-        processed_cells.append((name, png_buf))
+        pad_and_resize(processed, output_size, padding, resample).save(png_buf, "PNG")
+        return png_buf.getvalue()
 
-    if len(processed_cells) == 1:
-        name, png_buf = processed_cells[0]
+    if len(crops) == 1:
+        name, *bounds = crops[0]
         return Response(
-            content=png_buf.getvalue(),
+            content=render(*bounds),
             media_type="image/png",
             headers={"Content-Disposition": f'attachment; filename="{name}.png"'},
         )
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, png_buf in processed_cells:
-            zf.writestr(f"{name}.png", png_buf.getvalue())
-    buf.seek(0)
+        for name, *bounds in crops:
+            zf.writestr(f"{name}.png", render(*bounds))
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",

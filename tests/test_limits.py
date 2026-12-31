@@ -102,7 +102,7 @@ def test_extract_accepts_padding_in_range(padding):
     assert _extract({"cells": [CELL], "padding": padding}).status_code == 200
 
 
-@pytest.mark.parametrize("padding", [-0.1, 0.5, 1, 5, "0.1", None, True, float("nan"), float("inf")])
+@pytest.mark.parametrize("padding", [-0.1, 0.5, 1, 5, "0.1", None, True, float("nan"), float("inf"), 10**400])
 def test_extract_rejects_bad_padding(padding):
     resp = _extract({"cells": [CELL], "padding": padding})
     assert resp.status_code == 400
@@ -114,7 +114,7 @@ def test_extract_accepts_the_maximum_cell_count():
     assert resp.status_code == 200
 
 
-@pytest.mark.parametrize("cells", [[], [CELL] * 65, "cells", None, {"0": CELL}, ["cell"], [None]])
+@pytest.mark.parametrize("cells", [[], [CELL] * 201, "cells", None, {"0": CELL}, ["cell"], [None]])
 def test_extract_rejects_bad_cells(cells):
     resp = _extract({"cells": cells})
     assert resp.status_code == 400
@@ -130,7 +130,7 @@ def test_extract_rejects_bad_cell_dimensions(field, value):
 
 
 @pytest.mark.parametrize("field", ["x", "y"])
-@pytest.mark.parametrize("value", ["0", None, float("nan"), float("-inf")])
+@pytest.mark.parametrize("value", ["0", None, float("nan"), float("-inf"), 10**400])
 def test_extract_rejects_bad_cell_origin(field, value):
     assert _extract({"cells": [{**CELL, field: value}]}).status_code == 400
 
@@ -178,3 +178,36 @@ def test_preview_rejects_infinite_bounds():
 def test_engine_rejects_impossible_canvas(kwargs):
     with pytest.raises(ValueError):
         pad_and_resize(Image.new("RGBA", (10, 10), (1, 2, 3, 255)), **kwargs)
+
+
+def test_extract_limits_the_total_output():
+    at_limit = {"cells": [CELL] * 16, "output_size": 2048}
+    assert api.MAX_EXPORT_PIXELS == 16 * 2048**2
+    assert _extract(at_limit).status_code == 200
+    resp = _extract({**at_limit, "cells": [CELL] * 17})
+    assert resp.status_code == 400
+    assert "Export fewer cells" in resp.json()["error"]
+
+
+def test_extract_limits_the_total_cropped_area(monkeypatch):
+    monkeypatch.setattr(api, "MAX_SOURCE_PIXELS", 30_000)
+    assert _extract({"cells": [CELL] * 3, "output_size": 16}).status_code == 200
+    # Bounds are clamped to the 100x100 image before they are counted.
+    assert _extract({"cells": [{**CELL, "w": 9999}], "output_size": 16}).status_code == 200
+    resp = _extract({"cells": [{}] * 4, "output_size": 16})
+    assert resp.status_code == 400
+    assert "Export fewer cells" in resp.json()["error"]
+
+
+def test_every_cell_of_a_dense_detected_sheet_can_be_exported():
+    sheet = Image.new("RGB", (2000, 2000), (0, 255, 0))
+    for row in range(7):
+        for col in range(10):
+            sheet.paste((200, 50, 50), (col * 200 + 40, row * 285 + 30, col * 200 + 160, row * 285 + 250))
+    buf = io.BytesIO()
+    sheet.save(buf, "PNG")
+    files = {"file": ("sheet.png", buf.getvalue(), "image/png")}
+    cells = client.post("/api/analyze", files=files).json()["cells"]
+    assert len(cells) == 70
+    settings = json.dumps({"cells": [{**c, "name": f"icon-{c['index']}"} for c in cells]})
+    assert client.post("/api/extract", files=files, data={"settings": settings}).status_code == 200

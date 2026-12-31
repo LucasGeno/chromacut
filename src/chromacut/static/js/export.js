@@ -75,7 +75,10 @@ export async function doExport(btnExport, exportStatus, paddingSlider, nameField
 
     try {
         const resp = await fetch('api/extract', { method: 'POST', body: form });
-        if (!resp.ok) throw new Error(`Server error: ${resp.status}`);
+        if (!resp.ok) {
+            const { error } = await resp.json().catch(() => ({}));
+            throw new Error(error || `Server error: ${resp.status}`);
+        }
 
         const contentType = resp.headers.get('content-type') || '';
         const blob = await resp.blob();
